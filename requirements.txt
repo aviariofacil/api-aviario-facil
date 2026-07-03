@@ -1,0 +1,5 @@
+fastapi
+uvicorn
+pulp
+supabase
+python-dotenv
