@@ -48,14 +48,27 @@ def formular_racao(dados: DadosLote):
     res_cat = supabase.table("catalogo_oficial").select("*").in_("nome_ingrediente", list(estoque_map.keys())).execute()
     ingredientes = {i["nome_ingrediente"]: i for i in res_cat.data}
 
+    # AUDITORIA DE DADOS: Bloqueia a execução se o nome no estoque não bater com o catálogo
+    ingredientes_sem_cadastro = set(estoque_map.keys()) - set(ingredientes.keys())
+    if ingredientes_sem_cadastro:
+        raise HTTPException(
+            status_code=400, 
+            detail=f"Falha de sincronia. Os seguintes itens estão no estoque mas não existem no catálogo oficial: {', '.join(ingredientes_sem_cadastro)}"
+        )
+
     # 4. Motor de Otimização (PuLP)
     prob = pulp.LpProblem("Formulacao_Custo_Minimo", pulp.LpMinimize)
     vars_ = {}
 
     for nome, cat in ingredientes.items():
-        min_inc = (cat["limite_min_inclusao"] / 100) * dados.peso_batida_kg
-        max_inc = (cat["limite_max_inclusao"] / 100) * dados.peso_batida_kg
+        min_inc = (cat.get("limite_min_inclusao", 0) / 100) * dados.peso_batida_kg
+        max_inc = (cat.get("limite_max_inclusao", 100) / 100) * dados.peso_batida_kg
         limite_fisico = min(max_inc, estoque_map[nome]["qtd"])
+        
+        # PREVENÇÃO DE COLAPSO MATEMÁTICO: Se não tem estoque para cobrir o mínimo, não obriga o uso.
+        if limite_fisico < min_inc:
+            min_inc = 0.0 
+            
         vars_[nome] = pulp.LpVariable(f"x_{nome.replace(' ', '_')}", lowBound=min_inc, upBound=limite_fisico)
 
     # Custo Total
@@ -64,24 +77,24 @@ def formular_racao(dados: DadosLote):
     # Peso Total
     prob += pulp.lpSum([vars_[n] for n in ingredientes]) == dados.peso_batida_kg, "Peso_Total"
     
-    # Proteína Fixa
-    prob += pulp.lpSum([vars_[n] * (ingredientes[n]["proteina_bruta"]/100) for n in ingredientes]) >= (meta["meta_proteina_percent"]/100) * dados.peso_batida_kg, "Proteina"
+    # Proteína Fixa (Piso)
+    prob += pulp.lpSum([vars_[n] * (ingredientes[n].get("proteina_bruta", 0)/100) for n in ingredientes]) >= (meta.get("meta_proteina_percent", 0)/100) * dados.peso_batida_kg, "Proteina"
 
-    # RESTRIÇÃO DE TEMPERATURA (Energia Dinâmica)
+    # Energia (Ajustada por Temperatura)
     temp_limite = 25.0
     fator_ajuste = 0.007 
-    energia_meta = meta["meta_energia_kcal"]
+    energia_meta = meta.get("meta_energia_kcal", 0)
     
     if dados.temperatura_ambiente > temp_limite:
-        energia_meta = meta["meta_energia_kcal"] * (1 + ((dados.temperatura_ambiente - temp_limite) * fator_ajuste))
+        energia_meta = energia_meta * (1 + ((dados.temperatura_ambiente - temp_limite) * fator_ajuste))
 
-    prob += pulp.lpSum([vars_[n] * ingredientes[n]["energia_metabolizavel_aves"] for n in ingredientes]) >= energia_meta * dados.peso_batida_kg, "Energia"
+    prob += pulp.lpSum([vars_[n] * ingredientes[n].get("energia_metabolizavel_aves", 0) for n in ingredientes]) >= energia_meta * dados.peso_batida_kg, "Energia"
 
-    # TRAVA BIOLÓGICA: EXTRATO ETÉREO
+    # TRAVA BIOLÓGICA 1: Extrato Etéreo (Teto de Gordura)
     limite_ee = meta.get("meta_extrato_etereo_max_percent", 5.0)
-    prob += pulp.lpSum([vars_[n] * (ingredientes[n]["extrato_etereo"] / 100) for n in ingredientes]) <= (limite_ee / 100) * dados.peso_batida_kg, "Max_Extrato_Etereo"
+    prob += pulp.lpSum([vars_[n] * (ingredientes[n].get("extrato_etereo", 0) / 100) for n in ingredientes]) <= (limite_ee / 100) * dados.peso_batida_kg, "Max_Extrato_Etereo"
 
-    # MAPEAMENTO DINÂMICO DAS DEMAIS EXIGÊNCIAS (Ca, P, Na, AA)
+    # TRAVA BIOLÓGICA 2: MAPEAMENTO DINÂMICO (Ca, P, Na, AA) com Margem de Segurança
     regras_nutricionais = {
         "meta_calcio_percent": "calcio",
         "meta_fosforo_percent": "fosforo_disponivel_aves",
@@ -92,15 +105,25 @@ def formular_racao(dados: DadosLote):
         "meta_triptofano_dig_percent": "triptofano_dig"
     }
 
+    margem_seguranca = 1.05 # Permite no máximo 5% acima da exigência para não gerar toxidez
+
     for meta_col, cat_col in regras_nutricionais.items():
         valor_meta = meta.get(meta_col)
         if valor_meta and valor_meta > 0:
-            prob += pulp.lpSum([vars_[n] * (ingredientes[n][cat_col]/100) for n in ingredientes]) >= (valor_meta/100) * dados.peso_batida_kg, f"Req_{cat_col}"
+            req_kg = (valor_meta/100) * dados.peso_batida_kg
+            # Obriga a bater a exigência mínima
+            prob += pulp.lpSum([vars_[n] * (ingredientes[n].get(cat_col, 0)/100) for n in ingredientes]) >= req_kg, f"Req_Min_{cat_col}"
+            # Proíbe de ultrapassar o limite tóxico/desperdício
+            prob += pulp.lpSum([vars_[n] * (ingredientes[n].get(cat_col, 0)/100) for n in ingredientes]) <= req_kg * margem_seguranca, f"Req_Max_{cat_col}"
 
     # Solução
     prob.solve(pulp.PULP_CBC_CMD(msg=0))
     
     if pulp.LpStatus[prob.status] != 'Optimal':
-        raise HTTPException(status_code=400, detail="Inviável: estoque insuficiente ou metas impossíveis com os limites biológicos atuais.")
+        raise HTTPException(status_code=400, detail="Inviavel: O motor não conseguiu fechar a dieta. Verifique se o estoque possui ingredientes suficientes para bater as metas nutricionais sem estourar os limites toxicos.")
 
-    return {"status": "sucesso", "custo_total": pulp.value(prob.objective), "receita": {n: round(v.varValue, 2) for n, v in vars_.items() if v.varValue > 0.001}}
+    return {
+        "status": "sucesso", 
+        "custo_total": pulp.value(prob.objective), 
+        "receita": {n: round(v.varValue, 3) for n, v in vars_.items() if v.varValue > 0.001} # 3 casas decimais para capturar os micro-ingredientes
+    }
