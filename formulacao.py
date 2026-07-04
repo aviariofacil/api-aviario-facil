@@ -1,24 +1,3 @@
-import os
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
-from supabase import create_client, Client
-import pulp
-from dotenv import load_dotenv
-
-load_dotenv()
-
-# Conexão com chave de administrador
-supabase: Client = create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_KEY"))
-
-app = FastAPI(title="Motor Aviário Fácil - API")
-
-class DadosLote(BaseModel):
-    user_id: str
-    linhagem: str
-    idade_semanas: int
-    temperatura_ambiente: float
-    peso_batida_kg: float
-
 @app.post("/api/v1/formular")
 def formular_racao(dados: DadosLote):
     # Debug de Segurança
@@ -67,9 +46,9 @@ def formular_racao(dados: DadosLote):
     # Proteína Fixa
     prob += pulp.lpSum([vars_[n] * (ingredientes[n]["proteina_bruta"]/100) for n in ingredientes]) >= (meta["meta_proteina_percent"]/100) * dados.peso_batida_kg, "Proteina"
 
-    # RESTRIÇÃO DE TEMPERATURA (Lógica de Densidade Energética)
+    # RESTRIÇÃO DE TEMPERATURA (Energia)
     temp_limite = 25.0
-    fator_ajuste = 0.007 # +0.7% de exigência por grau acima de 25°C
+    fator_ajuste = 0.007 
     energia_meta = meta["meta_energia_kcal"]
     
     if dados.temperatura_ambiente > temp_limite:
@@ -77,10 +56,16 @@ def formular_racao(dados: DadosLote):
 
     prob += pulp.lpSum([vars_[n] * ingredientes[n]["energia_metabolizavel_aves"] for n in ingredientes]) >= energia_meta * dados.peso_batida_kg, "Energia"
 
+    # --- TRAVA BIOLÓGICA: EXTRATO ETÉREO ---
+    # Limite máximo de gordura (teto definido na tabela de exigências)
+    limite_ee = meta.get("meta_extrato_etereo_max_percent", 5.0) # Fallback para 5% se não encontrar
+    
+    prob += pulp.lpSum([vars_[n] * (ingredientes[n]["extrato_etereo"] / 100) for n in ingredientes]) <= (limite_ee / 100) * dados.peso_batida_kg, "Max_Extrato_Etereo"
+
     # Solução
     prob.solve(pulp.PULP_CBC_CMD(msg=0))
     
     if pulp.LpStatus[prob.status] != 'Optimal':
-        raise HTTPException(status_code=400, detail="Inviável: estoque insuficiente ou metas impossíveis com os ingredientes atuais.")
+        raise HTTPException(status_code=400, detail="Inviável: estoque insuficiente ou metas impossíveis com os ingredientes e limites biológicos atuais.")
 
     return {"status": "sucesso", "custo_total": pulp.value(prob.objective), "receita": {n: round(v.varValue, 2) for n, v in vars_.items() if v.varValue > 0.001}}
