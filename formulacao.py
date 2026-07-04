@@ -7,7 +7,6 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# Conexão com chave de administrador
 supabase: Client = create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_KEY"))
 
 app = FastAPI(title="Motor Aviário Fácil - API")
@@ -21,7 +20,6 @@ class DadosLote(BaseModel):
 
 @app.post("/api/v1/formular")
 def formular_racao(dados: DadosLote):
-    # Debug de Segurança
     user_id_limpo = dados.user_id.strip()
     
     # 1. Buscar Metas Nutricionais
@@ -48,12 +46,12 @@ def formular_racao(dados: DadosLote):
     res_cat = supabase.table("catalogo_oficial").select("*").in_("nome_ingrediente", list(estoque_map.keys())).execute()
     ingredientes = {i["nome_ingrediente"]: i for i in res_cat.data}
 
-    # AUDITORIA DE DADOS: Bloqueia a execução se o nome no estoque não bater com o catálogo
+    # Auditoria de Sincronia
     ingredientes_sem_cadastro = set(estoque_map.keys()) - set(ingredientes.keys())
     if ingredientes_sem_cadastro:
         raise HTTPException(
             status_code=400, 
-            detail=f"Falha de sincronia. Os seguintes itens estão no estoque mas não existem no catálogo oficial: {', '.join(ingredientes_sem_cadastro)}"
+            detail=f"Falha de sincronia. Itens no estoque sem catálogo oficial: {', '.join(ingredientes_sem_cadastro)}"
         )
 
     # 4. Motor de Otimização (PuLP)
@@ -61,77 +59,85 @@ def formular_racao(dados: DadosLote):
     vars_ = {}
 
     for nome, cat in ingredientes.items():
-        min_inc = (cat.get("limite_min_inclusao", 0) / 100) * dados.peso_batida_kg
-        max_inc = (cat.get("limite_max_inclusao", 100) / 100) * dados.peso_batida_kg
+        min_inc = (cat.get("limite_min_inclusao") or 0) / 100 * dados.peso_batida_kg
+        max_inc = (cat.get("limite_max_inclusao") or 100) / 100 * dados.peso_batida_kg
         limite_fisico = min(max_inc, estoque_map[nome]["qtd"])
         
-        # PREVENÇÃO DE COLAPSO MATEMÁTICO: Se não tem estoque para cobrir o mínimo, não obriga o uso.
         if limite_fisico < min_inc:
             min_inc = 0.0 
             
         vars_[nome] = pulp.LpVariable(f"x_{nome.replace(' ', '_')}", lowBound=min_inc, upBound=limite_fisico)
 
-    # Custo Total
+    # Custo Total e Peso Estrito
     prob += pulp.lpSum([vars_[n] * estoque_map[n]["preco"] for n in ingredientes]), "Custo"
-    
-    # Peso Total
     prob += pulp.lpSum([vars_[n] for n in ingredientes]) == dados.peso_batida_kg, "Peso_Total"
     
-    # Proteína Fixa (Piso)
-    prob += pulp.lpSum([vars_[n] * (ingredientes[n].get("proteina_bruta", 0)/100) for n in ingredientes]) >= (meta.get("meta_proteina_percent", 0)/100) * dados.peso_batida_kg, "Proteina"
+    # --- PARÂMETROS DE FLEXIBILIDADE NUTRICIONAL (MAIS OU PARA MENOS) ---
+    FLEX_PISO_GERAL = 0.97       # Admite até 3% a menos em macros e aminoácidos para viabilizar a batida
+    FLEX_PISO_MINERAL = 0.96     # Admite até 4% a menos em minerais críticos se o estoque apertar
+    FLEX_TETO_CALCIO = 1.06      # Margem superior do Cálcio controlada (máximo 6% acima)
+    FLEX_TETO_MICRO_MINERAL = 1.35 # Fósforo e Sódio livres para flutuar até 35% acima (acomoda o Núcleo)
 
-    # Energia (Ajustada por Temperatura)
+    # Proteína (Flexível para menos)
+    meta_pb = ((meta.get("meta_proteina_percent") or 0)/100) * dados.peso_batida_kg
+    prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("proteina_bruta") or 0)/100) for n in ingredientes]) >= meta_pb * FLEX_PISO_GERAL, "Proteina"
+
+    # Energia (Flexível para menos)
     temp_limite = 25.0
     fator_ajuste = 0.007 
-    energia_meta = meta.get("meta_energia_kcal", 0)
-    
+    energia_meta = meta.get("meta_energia_kcal") or 0
     if dados.temperatura_ambiente > temp_limite:
         energia_meta = energia_meta * (1 + ((dados.temperatura_ambiente - temp_limite) * fator_ajuste))
+    
+    meta_en = energia_meta * dados.peso_batida_kg
+    prob += pulp.lpSum([vars_[n] * (ingredientes[n].get("energia_metabolizavel_aves") or 0) for n in ingredientes]) >= meta_en * FLEX_PISO_GERAL, "Energia"
 
-    prob += pulp.lpSum([vars_[n] * ingredientes[n].get("energia_metabolizavel_aves", 0) for n in ingredientes]) >= energia_meta * dados.peso_batida_kg, "Energia"
+    # Gordura Máxima (Teto elástico)
+    limite_ee = (meta.get("meta_extrato_etereo_max_percent") or 5.0) / 100 * dados.peso_batida_kg
+    prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("extrato_etereo") or 0) / 100) for n in ingredientes]) <= limite_ee * 1.15, "Max_Extrato_Etereo"
 
-    # TRAVA BIOLÓGICA 1: Extrato Etéreo (Teto de Gordura)
-    limite_ee = meta.get("meta_extrato_etereo_max_percent", 5.0)
-    prob += pulp.lpSum([vars_[n] * (ingredientes[n].get("extrato_etereo", 0) / 100) for n in ingredientes]) <= (limite_ee / 100) * dados.peso_batida_kg, "Max_Extrato_Etereo"
+    # --- MINERAIS FLEXIBILIZADOS ---
+    
+    # Cálcio (Janela controlada para não quebrar a casca do ovo)
+    valor_calcio = meta.get("meta_calcio_percent")
+    if valor_calcio and valor_calcio > 0:
+        req_ca = (valor_calcio / 100) * dados.peso_batida_kg
+        prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("calcio") or 0)/100) for n in ingredientes]) >= req_ca * FLEX_PISO_MINERAL, "Req_Min_calcio"
+        prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("calcio") or 0)/100) for n in ingredientes]) <= req_ca * FLEX_TETO_CALCIO, "Req_Max_calcio"
 
-    # TRAVA BIOLÓGICA 2: Minerais (Teto Rigoroso de 5% para evitar toxidez)
-    regras_minerais = {
-        "meta_calcio_percent": "calcio",
+    # Fósforo e Sódio (Janela elástica para absorver a concentração do Núcleo)
+    regras_micro = {
         "meta_fosforo_percent": "fosforo_disponivel_aves",
         "meta_sodio_percent": "sodio"
     }
-
-    margem_seguranca_mineral = 1.05 
-
-    for meta_col, cat_col in regras_minerais.items():
+    for meta_col, cat_col in regras_micro.items():
         valor_meta = meta.get(meta_col)
         if valor_meta and valor_meta > 0:
-            req_kg = (valor_meta/100) * dados.peso_batida_kg
-            # Piso (Mínimo exigido)
-            prob += pulp.lpSum([vars_[n] * (ingredientes[n].get(cat_col, 0)/100) for n in ingredientes]) >= req_kg, f"Req_Min_{cat_col}"
-            # Teto (Máximo permitido - 5% extra)
-            prob += pulp.lpSum([vars_[n] * (ingredientes[n].get(cat_col, 0)/100) for n in ingredientes]) <= req_kg * margem_seguranca_mineral, f"Req_Max_{cat_col}"
+            req_micro = (valor_meta / 100) * dados.peso_batida_kg
+            prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get(cat_col) or 0)/100) for n in ingredientes]) >= req_micro * FLEX_PISO_MINERAL, f"Req_Min_{cat_col}"
+            prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get(cat_col) or 0)/100) for n in ingredientes]) <= req_micro * FLEX_TETO_MICRO_MINERAL, f"Req_Max_{cat_col}"
 
-    # TRAVA BIOLÓGICA 3: Aminoácidos (Sem teto restrito. A Soja excede naturalmente e o custo controla os sintéticos)
+    # --- AMINOÁCIDOS FLEXIBILIZADOS (Volta da Met+Cis Combinada) ---
     regras_aminoacidos = {
         "meta_lisina_dig_percent": "lisina_dig",
-        "meta_met_cis_dig_percent": "metionina_cistina_dig",
+        "meta_met_cis_dig_percent": "metionina_cistina_dig", # Alvo original restaurado
         "meta_treonina_dig_percent": "treonina_dig",
         "meta_triptofano_dig_percent": "triptofano_dig"
     }
-
     for meta_col, cat_col in regras_aminoacidos.items():
         valor_meta = meta.get(meta_col)
         if valor_meta and valor_meta > 0:
-            req_kg = (valor_meta/100) * dados.peso_batida_kg
-            # Apenas Piso (Mínimo exigido)
-            prob += pulp.lpSum([vars_[n] * (ingredientes[n].get(cat_col, 0)/100) for n in ingredientes]) >= req_kg, f"Req_Min_{cat_col}"
+            req_aa = (valor_meta / 100) * dados.peso_batida_kg
+            prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get(cat_col) or 0)/100) for n in ingredientes]) >= req_aa * FLEX_PISO_GERAL, f"Req_Min_{cat_col}"
 
-    # Solução
+    # Execução do Solver
     prob.solve(pulp.PULP_CBC_CMD(msg=0))
     
     if pulp.LpStatus[prob.status] != 'Optimal':
-        raise HTTPException(status_code=400, detail="Inviavel: O motor não conseguiu fechar a dieta. Verifique se o estoque possui ingredientes suficientes para bater as metas nutricionais.")
+        raise HTTPException(
+            status_code=400, 
+            detail="Inviavel: Mesmo com a flexibilizacao das margens, os ingredientes no estoque nao sao matematicamente suficientes para alcancar os niveis biologicos minimos da ave."
+        )
 
     return {
         "status": "sucesso", 
