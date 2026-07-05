@@ -185,5 +185,5 @@ def formular_racao(dados: DadosLote):
     return {
         "status": "sucesso", 
         "custo_total": pulp.value(prob.objective), 
-        "receita": {n: round(v.varValue, 3) for n, v in vars_.items() if v.varValue > 0.001}
+        "receita": [{"nome": n, "peso": round(v.varValue, 3)} for n, v in vars_.items() if v.varValue > 0.001]
     }
