@@ -1,5 +1,6 @@
 import os
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from supabase import create_client, Client
 import pulp
@@ -10,6 +11,17 @@ load_dotenv()
 supabase: Client = create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_KEY"))
 
 app = FastAPI(title="Motor Aviário Fácil - API")
+
+# =================================================================
+# LIBERAÇÃO DE ACESSO (CORS) - A CHAVE PARA O FLUTTERFLOW
+# =================================================================
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # Em produção estrita, você trocaria "*" pela URL do seu app
+    allow_credentials=True,
+    allow_methods=["*"],  # Libera o famigerado 'OPTIONS' e 'POST'
+    allow_headers=["*"],
+)
 
 class DadosLote(BaseModel):
     user_id: str
@@ -62,7 +74,6 @@ def formular_racao(dados: DadosLote):
 
     # =================================================================
     # SCANNER DE DIAGNÓSTICO (PRE-FLIGHT CHECK)
-    # Identifica deficiências físicas e nutricionais antes do colapso
     # =================================================================
     motivos_falha = []
     
@@ -71,7 +82,7 @@ def formular_racao(dados: DadosLote):
     if peso_total_estoque < dados.peso_batida_kg:
         motivos_falha.append(f"Volume insuficiente: Você tem {round(peso_total_estoque, 2)}kg no estoque, mas pediu uma batida de {dados.peso_batida_kg}kg.")
 
-    # 2. Checagem de Macronutrientes Críticos (Massa Máxima Disponível vs Exigência)
+    # 2. Checagem de Macronutrientes Críticos
     varredura_nutricional = [
         ("meta_proteina_percent", "proteina_bruta", "Proteína Bruta", FLEX_PISO_GERAL),
         ("meta_calcio_percent", "calcio", "Cálcio", FLEX_PISO_MINERAL),
@@ -84,15 +95,12 @@ def formular_racao(dados: DadosLote):
     for meta_col, cat_col, nome_amigavel, flex_piso in varredura_nutricional:
         valor_meta = meta.get(meta_col)
         if valor_meta and valor_meta > 0:
-            # Exigência real em kg para a batida (com a tolerância configurada)
             exigencia_kg = (valor_meta / 100) * dados.peso_batida_kg * flex_piso
-            # Quanto desse nutriente existe somando TODO o estoque atual?
             max_disp_estoque = sum(estoque_map[n]["qtd"] * ((ingredientes[n].get(cat_col) or 0)/100) for n in ingredientes)
             
             if max_disp_estoque < exigencia_kg:
                 motivos_falha.append(f"Déficit crítico de {nome_amigavel}: O estoque total fornece no máximo {round(max_disp_estoque, 3)}kg, mas a batida exige {round(exigencia_kg, 3)}kg.")
 
-    # Aborta imediatamente se houver falha e devolve o diagnóstico detalhado
     if motivos_falha:
         raise HTTPException(
             status_code=400, 
@@ -121,11 +129,11 @@ def formular_racao(dados: DadosLote):
     prob += pulp.lpSum([vars_[n] * estoque_map[n]["preco"] for n in ingredientes]), "Custo"
     prob += pulp.lpSum([vars_[n] for n in ingredientes]) == dados.peso_batida_kg, "Peso_Total"
     
-    # Proteína (Flexível para menos)
+    # Proteína
     meta_pb = ((meta.get("meta_proteina_percent") or 0)/100) * dados.peso_batida_kg
     prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("proteina_bruta") or 0)/100) for n in ingredientes]) >= meta_pb * FLEX_PISO_GERAL, "Proteina"
 
-    # Energia (Flexível para menos)
+    # Energia (Ajuste de Estresse Térmico)
     temp_limite = 25.0
     fator_ajuste = 0.007 
     energia_meta = meta.get("meta_energia_kcal") or 0
@@ -135,20 +143,17 @@ def formular_racao(dados: DadosLote):
     meta_en = energia_meta * dados.peso_batida_kg
     prob += pulp.lpSum([vars_[n] * (ingredientes[n].get("energia_metabolizavel_aves") or 0) for n in ingredientes]) >= meta_en * FLEX_PISO_GERAL, "Energia"
 
-    # Gordura Máxima (Teto elástico)
+    # Gordura Máxima
     limite_ee = (meta.get("meta_extrato_etereo_max_percent") or 5.0) / 100 * dados.peso_batida_kg
     prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("extrato_etereo") or 0) / 100) for n in ingredientes]) <= limite_ee * 1.15, "Max_Extrato_Etereo"
 
-    # --- MINERAIS FLEXIBILIZADOS ---
-    
-    # Cálcio (Janela controlada)
+    # --- MINERAIS ---
     valor_calcio = meta.get("meta_calcio_percent")
     if valor_calcio and valor_calcio > 0:
         req_ca = (valor_calcio / 100) * dados.peso_batida_kg
         prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("calcio") or 0)/100) for n in ingredientes]) >= req_ca * FLEX_PISO_MINERAL, "Req_Min_calcio"
         prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("calcio") or 0)/100) for n in ingredientes]) <= req_ca * FLEX_TETO_CALCIO, "Req_Max_calcio"
 
-    # Fósforo e Sódio (Janela elástica)
     regras_micro = {
         "meta_fosforo_percent": "fosforo_disponivel_aves",
         "meta_sodio_percent": "sodio"
@@ -160,7 +165,7 @@ def formular_racao(dados: DadosLote):
             prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get(cat_col) or 0)/100) for n in ingredientes]) >= req_micro * FLEX_PISO_MINERAL, f"Req_Min_{cat_col}"
             prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get(cat_col) or 0)/100) for n in ingredientes]) <= req_micro * FLEX_TETO_MICRO_MINERAL, f"Req_Max_{cat_col}"
 
-    # --- AMINOÁCIDOS FLEXIBILIZADOS ---
+    # --- AMINOÁCIDOS ---
     regras_aminoacidos = {
         "meta_lisina_dig_percent": "lisina_dig",
         "meta_met_cis_dig_percent": "metionina_cistina_dig", 
