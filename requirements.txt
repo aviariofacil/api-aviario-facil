@@ -3,3 +3,4 @@ uvicorn
 pulp
 supabase
 python-dotenv
+fpdf2

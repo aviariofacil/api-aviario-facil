@@ -1,28 +1,34 @@
 import os
+import io
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from supabase import create_client, Client
 import pulp
 from dotenv import load_dotenv
+from fpdf import FPDF
 
 load_dotenv()
 
+# =================================================================
+# INICIALIZAÇÃO E CONEXÕES
+# =================================================================
 supabase: Client = create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_KEY"))
 
 app = FastAPI(title="Motor Aviário Fácil - API")
 
-# =================================================================
-# LIBERAÇÃO DE ACESSO (CORS) - A CHAVE PARA O FLUTTERFLOW
-# =================================================================
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Em produção estrita, você trocaria "*" pela URL do seu app
+    allow_origins=["*"], 
     allow_credentials=True,
-    allow_methods=["*"],  # Libera o famigerado 'OPTIONS' e 'POST'
+    allow_methods=["*"], 
     allow_headers=["*"],
 )
 
+# =================================================================
+# MODELOS DE DADOS (Pydantic)
+# =================================================================
 class DadosLote(BaseModel):
     user_id: str
     linhagem: str
@@ -30,6 +36,19 @@ class DadosLote(BaseModel):
     temperatura_ambiente: float
     peso_batida_kg: float
 
+class ItemReceita(BaseModel):
+    nome: str
+    peso: float
+
+class DadosRelatorio(BaseModel):
+    lote: str
+    peso_total: float
+    custo_total: float
+    composicao: list[ItemReceita]
+
+# =================================================================
+# ENDPOINT 1: MOTOR DE FORMULAÇÃO MATEMÁTICA
+# =================================================================
 @app.post("/api/v1/formular")
 def formular_racao(dados: DadosLote):
     user_id_limpo = dados.user_id.strip()
@@ -54,7 +73,7 @@ def formular_racao(dados: DadosLote):
     
     estoque_map = {item["nome_produto"]: {"preco": float(item["preco_medio"] or 0), "qtd": float(item["quantidade_atual"])} for item in res_estoque.data}
 
-    # 3. Buscar Catálogo
+    # 3. Buscar Catálogo Oficial
     res_cat = supabase.table("catalogo_oficial").select("*").in_("nome_ingrediente", list(estoque_map.keys())).execute()
     ingredientes = {i["nome_ingrediente"]: i for i in res_cat.data}
 
@@ -66,23 +85,19 @@ def formular_racao(dados: DadosLote):
             detail=f"Falha de sincronia. Itens no estoque sem catálogo oficial: {', '.join(ingredientes_sem_cadastro)}"
         )
 
-    # --- PARÂMETROS DE FLEXIBILIDADE NUTRICIONAL (MAIS OU PARA MENOS) ---
-    FLEX_PISO_GERAL = 0.97       # Admite até 3% a menos em macros e aminoácidos para viabilizar a batida
-    FLEX_PISO_MINERAL = 0.96     # Admite até 4% a menos em minerais críticos se o estoque apertar
-    FLEX_TETO_CALCIO = 1.06      # Margem superior do Cálcio controlada (máximo 6% acima)
-    FLEX_TETO_MICRO_MINERAL = 1.35 # Fósforo e Sódio livres para flutuar até 35% acima (acomoda o Núcleo)
+    # --- PARÂMETROS DE FLEXIBILIDADE NUTRICIONAL ---
+    FLEX_PISO_GERAL = 0.97       
+    FLEX_PISO_MINERAL = 0.96     
+    FLEX_TETO_CALCIO = 1.06      
+    FLEX_TETO_MICRO_MINERAL = 1.35 
 
-    # =================================================================
-    # SCANNER DE DIAGNÓSTICO (PRE-FLIGHT CHECK)
-    # =================================================================
+    # --- SCANNER DE DIAGNÓSTICO (PRE-FLIGHT CHECK) ---
     motivos_falha = []
     
-    # 1. Checagem de Volume Físico
     peso_total_estoque = sum(estoque_map[n]["qtd"] for n in ingredientes)
     if peso_total_estoque < dados.peso_batida_kg:
         motivos_falha.append(f"Volume insuficiente: Você tem {round(peso_total_estoque, 2)}kg no estoque, mas pediu uma batida de {dados.peso_batida_kg}kg.")
 
-    # 2. Checagem de Macronutrientes Críticos
     varredura_nutricional = [
         ("meta_proteina_percent", "proteina_bruta", "Proteína Bruta", FLEX_PISO_GERAL),
         ("meta_calcio_percent", "calcio", "Cálcio", FLEX_PISO_MINERAL),
@@ -109,7 +124,6 @@ def formular_racao(dados: DadosLote):
                 "diagnostico": motivos_falha
             }
         )
-    # =================================================================
 
     # 4. Motor de Otimização (PuLP)
     prob = pulp.LpProblem("Formulacao_Custo_Minimo", pulp.LpMinimize)
@@ -133,11 +147,13 @@ def formular_racao(dados: DadosLote):
     meta_pb = ((meta.get("meta_proteina_percent") or 0)/100) * dados.peso_batida_kg
     prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("proteina_bruta") or 0)/100) for n in ingredientes]) >= meta_pb * FLEX_PISO_GERAL, "Proteina"
 
-    # Energia (Ajuste de Estresse Térmico)
+    # --- ENERGIA (Ajuste de Estresse Térmico Inteligente) ---
     temp_limite = 25.0
     fator_ajuste = 0.007 
     energia_meta = meta.get("meta_energia_kcal") or 0
-    if dados.temperatura_ambiente > temp_limite:
+    semana_imunidade = 4 
+
+    if dados.idade_semanas > semana_imunidade and dados.temperatura_ambiente > temp_limite:
         energia_meta = energia_meta * (1 + ((dados.temperatura_ambiente - temp_limite) * fator_ajuste))
     
     meta_en = energia_meta * dados.peso_batida_kg
@@ -192,3 +208,51 @@ def formular_racao(dados: DadosLote):
         "custo_total": pulp.value(prob.objective), 
         "receita": [{"nome": n, "peso": round(v.varValue, 3)} for n, v in vars_.items() if v.varValue > 0.001]
     }
+
+# =================================================================
+# ENDPOINT 2: GERADOR DE RELATÓRIO PDF (BLINDADO)
+# =================================================================
+@app.post("/api/v1/gerar-pdf")
+def gerar_pdf(dados: DadosRelatorio):
+    try:
+        pdf = FPDF()
+        pdf.add_page()
+        
+        # Cabeçalho
+        pdf.set_font("helvetica", "B", 16)
+        pdf.cell(0, 10, "Receita Oficial - Formulacao Inteligente", ln=True, align="C")
+        pdf.ln(5)
+        
+        # Informações Gerais
+        pdf.set_font("helvetica", "", 12)
+        pdf.cell(0, 8, f"Lote/Identificacao: {dados.lote}", ln=True)
+        pdf.cell(0, 8, f"Peso da Batida: {dados.peso_total} kg", ln=True)
+        pdf.cell(0, 8, f"Custo Total Estimado: R$ {dados.custo_total:.2f}", ln=True)
+        pdf.ln(10)
+        
+        # Tabela de Ingredientes - Cabeçalho
+        pdf.set_font("helvetica", "B", 12)
+        pdf.cell(100, 10, "Ingrediente", border=1)
+        pdf.cell(50, 10, "Quantidade (kg)", border=1, ln=True, align="C")
+        
+        # Tabela de Ingredientes - Linhas
+        pdf.set_font("helvetica", "", 12)
+        for item in dados.composicao:
+            pdf.cell(100, 10, item.nome, border=1)
+            pdf.cell(50, 10, f"{item.peso:.3f}", border=1, ln=True, align="C")
+            
+        # Rodapé
+        pdf.ln(10)
+        pdf.set_font("helvetica", "I", 10)
+        pdf.cell(0, 10, "Gerado pelo sistema Motor Aviario Facil", ln=True, align="C")
+        
+        # Converter para binário e atirar via Streaming
+        pdf_bytes = pdf.output()
+        
+        return StreamingResponse(
+            io.BytesIO(bytes(pdf_bytes)), 
+            media_type="application/pdf", 
+            headers={"Content-Disposition": "attachment; filename=receita_aviario.pdf"}
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Erro ao gerar documento: {str(e)}")
