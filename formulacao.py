@@ -40,14 +40,16 @@ class ItemReceita(BaseModel):
     nome: str
     peso: float
 
-class DadosRelatorio(BaseModel):
-    lote: str
-    peso_total: float
+class DadosConfirmacao(BaseModel):
+    lote_id: str
+    nome_lote: str
+    peso_batida_kg: float
     custo_total: float
-    composicao: list[ItemReceita]
+    composicao_nova: list[ItemReceita]
+
 
 # =================================================================
-# ENDPOINT 1: MOTOR DE FORMULAÇÃO MATEMÁTICA
+# ENDPOINT 1: MOTOR DE FORMULAÇÃO MATEMÁTICA (SIMULAÇÃO)
 # =================================================================
 @app.post("/api/v1/formular")
 def formular_racao(dados: DadosLote):
@@ -209,42 +211,100 @@ def formular_racao(dados: DadosLote):
         "receita": [{"nome": n, "peso": round(v.varValue, 3)} for n, v in vars_.items() if v.varValue > 0.001]
     }
 
+
 # =================================================================
-# ENDPOINT 2: GERADOR DE RELATÓRIO PDF (BLINDADO)
+# ENDPOINT 2: O COMMIT E A ORDEM DE SERVIÇO (ATUALIZA O BANCO E GERA PDF)
 # =================================================================
-@app.post("/api/v1/gerar-pdf")
-def gerar_pdf(dados: DadosRelatorio):
+@app.post("/api/v1/confirmar-racao-pdf")
+def confirmar_e_gerar_os(dados: DadosConfirmacao):
+    # 1. BUSCAR A RECEITA ANTIGA (Antes de sobrescrever)
+    res_lote = supabase.table("lotes").select("racao_atual").eq("id", dados.lote_id).execute()
+    
+    if not res_lote.data:
+        raise HTTPException(status_code=404, detail="Lote não encontrado no banco de dados.")
+    
+    racao_antiga = res_lote.data[0].get("racao_atual") or {}
+    teve_racao_anterior = bool(racao_antiga.get("composicao"))
+
+    # 2. ATUALIZAR O BANCO (O Commit Real)
+    nova_racao_json = {
+        "custo_total": dados.custo_total,
+        "composicao": [item.dict() for item in dados.composicao_nova]
+    }
+    supabase.table("lotes").update({"racao_atual": nova_racao_json}).eq("id", dados.lote_id).execute()
+
+    # 3. GERAR A ORDEM DE SERVIÇO (PDF BLINDADO)
     try:
-        pdf = FPDF()
+        pdf = FPDF(orientation="L", format="A4") # Paisagem para caber a tabela de assinatura
         pdf.add_page()
         
-        # Cabeçalho
+        # --- CABEÇALHO ---
         pdf.set_font("helvetica", "B", 16)
-        pdf.cell(0, 10, "Receita Oficial - Formulacao Inteligente", ln=True, align="C")
+        pdf.cell(0, 10, "ORDEM DE SERVICO: TRANSICAO E MISTURA DE RACAO", ln=True, align="C")
         pdf.ln(5)
         
-        # Informações Gerais
         pdf.set_font("helvetica", "", 12)
-        pdf.cell(0, 8, f"Lote/Identificacao: {dados.lote}", ln=True)
-        pdf.cell(0, 8, f"Peso da Batida: {dados.peso_total} kg", ln=True)
-        pdf.cell(0, 8, f"Custo Total Estimado: R$ {dados.custo_total:.2f}", ln=True)
+        pdf.cell(0, 8, f"Lote/Galpao: {dados.nome_lote} | Lote ID: {dados.lote_id[:8]}...", ln=True)
+        pdf.cell(0, 8, f"Peso Diario da Batida: {dados.peso_batida_kg} kg", ln=True)
         pdf.ln(10)
-        
-        # Tabela de Ingredientes - Cabeçalho
+
+        # --- A RECEITA NOVA (Apenas para referência do tratador) ---
         pdf.set_font("helvetica", "B", 12)
-        pdf.cell(100, 10, "Ingrediente", border=1)
-        pdf.cell(50, 10, "Quantidade (kg)", border=1, ln=True, align="C")
-        
-        # Tabela de Ingredientes - Linhas
-        pdf.set_font("helvetica", "", 12)
-        for item in dados.composicao:
-            pdf.cell(100, 10, item.nome, border=1)
-            pdf.cell(50, 10, f"{item.peso:.3f}", border=1, ln=True, align="C")
-            
-        # Rodapé
+        pdf.cell(0, 8, "FORMULACAO DA RACAO NOVA (DESTINO):", ln=True)
+        pdf.set_font("helvetica", "", 11)
+        texto_nova = " | ".join([f"{item.nome}: {item.peso:.2f}kg" for item in dados.composicao_nova])
+        pdf.multi_cell(0, 8, texto_nova)
         pdf.ln(10)
-        pdf.set_font("helvetica", "I", 10)
-        pdf.cell(0, 10, "Gerado pelo sistema Motor Aviario Facil", ln=True, align="C")
+
+        # --- TABELA DE TRANSIÇÃO (A REGRA DA BETONEIRA) ---
+        pdf.set_font("helvetica", "B", 12)
+        if teve_racao_anterior:
+            pdf.cell(0, 10, "CRONOGRAMA RIGOROSO DE TRANSICAO (7 DIAS):", ln=True)
+        else:
+            pdf.cell(0, 10, "PRIMEIRA RACAO (SEM TRANSICAO NECESSARIA):", ln=True)
+        
+        pdf.set_font("helvetica", "B", 10)
+        # Cabeçalhos da Tabela
+        pdf.cell(30, 10, "DIA", border=1, align="C")
+        pdf.cell(50, 10, "RACAO ANTIGA (KG)", border=1, align="C")
+        pdf.cell(50, 10, "RACAO NOVA (KG)", border=1, align="C")
+        pdf.cell(40, 10, "TOTAL (KG)", border=1, align="C")
+        pdf.cell(80, 10, "ASSINATURA DO OPERADOR", border=1, align="C")
+        pdf.ln(10)
+
+        pdf.set_font("helvetica", "", 11)
+
+        # Lógica de cálculo dos 7 dias
+        dias_transicao = [
+            ("Dia 1", 0.75, 0.25),
+            ("Dia 2", 0.75, 0.25),
+            ("Dia 3", 0.50, 0.50),
+            ("Dia 4", 0.50, 0.50),
+            ("Dia 5", 0.25, 0.75),
+            ("Dia 6", 0.25, 0.75),
+            ("Dia 7", 0.00, 1.00),
+        ]
+
+        if not teve_racao_anterior:
+            # Se não tem ração anterior, é direto 100% da nova
+            dias_transicao = [("Dia 1 em diante", 0.0, 1.0)]
+
+        for dia_nome, perc_antiga, perc_nova in dias_transicao:
+            kg_antiga = dados.peso_batida_kg * perc_antiga
+            kg_nova = dados.peso_batida_kg * perc_nova
+            
+            pdf.cell(30, 12, dia_nome, border=1, align="C")
+            pdf.cell(50, 12, f"{kg_antiga:.2f} kg", border=1, align="C")
+            pdf.cell(50, 12, f"{kg_nova:.2f} kg", border=1, align="C")
+            pdf.cell(40, 12, f"{dados.peso_batida_kg:.2f} kg", border=1, align="C")
+            pdf.cell(80, 12, "", border=1, align="C") # Espaço em branco para assinar a caneta
+            pdf.ln(12)
+
+        # --- RODAPÉ E AVISO ---
+        pdf.ln(10)
+        pdf.set_font("helvetica", "B", 10)
+        pdf.set_text_color(200, 0, 0) # Texto em vermelho
+        pdf.cell(0, 10, "ATENCAO: Mudancas bruscas de racao sem respeitar a transicao acima causam queda letal na producao.", ln=True, align="C")
         
         # Converter para binário e atirar via Streaming
         pdf_bytes = pdf.output()
@@ -252,7 +312,7 @@ def gerar_pdf(dados: DadosRelatorio):
         return StreamingResponse(
             io.BytesIO(bytes(pdf_bytes)), 
             media_type="application/pdf", 
-            headers={"Content-Disposition": "attachment; filename=receita_aviario.pdf"}
+            headers={"Content-Disposition": f"attachment; filename=OS_Transicao_{dados.nome_lote}.pdf"}
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erro ao gerar documento: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Erro crítico ao gerar a Ordem de Serviço: {str(e)}")
