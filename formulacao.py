@@ -1,8 +1,9 @@
 import os
 import io
+import uuid # <-- Adicionado para gerar hashes únicos nos PDFs
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse # Mantido caso precise no futuro, mas não usado neste endpoint
 from pydantic import BaseModel
 from supabase import create_client, Client
 import pulp
@@ -306,13 +307,31 @@ def confirmar_e_gerar_os(dados: DadosConfirmacao):
         pdf.set_text_color(200, 0, 0) # Texto em vermelho
         pdf.cell(0, 10, "ATENCAO: Mudancas bruscas de racao sem respeitar a transicao acima causam queda letal na producao.", ln=True, align="C")
         
-        # Converter para binário e atirar via Streaming
+        # Converter para binário
         pdf_bytes = pdf.output()
         
-        return StreamingResponse(
-            io.BytesIO(bytes(pdf_bytes)), 
-            media_type="application/pdf", 
-            headers={"Content-Disposition": f"attachment; filename=OS_Transicao_{dados.nome_lote}.pdf"}
+        # --- A MÁGICA DA ARQUITETURA ESCALÁVEL COMEÇA AQUI ---
+        # 1. Limpar nome e gerar ID único para o arquivo
+        hash_unico = uuid.uuid4().hex[:8]
+        nome_lote_limpo = dados.nome_lote.replace(" ", "_").replace("/", "-")
+        nome_arquivo = f"OS_Transicao_{nome_lote_limpo}_{hash_unico}.pdf"
+        
+        # 2. Upload para o bucket "pdfs" no Supabase Storage
+        supabase.storage.from_("pdfs").upload(
+            path=nome_arquivo, 
+            file=bytes(pdf_bytes),
+            file_options={"content-type": "application/pdf"}
         )
+        
+        # 3. Pegar o Link Público
+        url_publica = supabase.storage.from_("pdfs").get_public_url(nome_arquivo)
+        
+        # 4. Devolver apenas um JSON leve para o celular/navegador
+        return {
+            "status": "sucesso", 
+            "url_pdf": url_publica,
+            "mensagem": "Ordem de Serviço gerada e arquivada."
+        }
+
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erro crítico ao gerar a Ordem de Serviço: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Erro crítico ao gerar e salvar a Ordem de Serviço: {str(e)}")
