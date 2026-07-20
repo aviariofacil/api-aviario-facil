@@ -1,10 +1,9 @@
 import os
 import io
-import uuid # <-- Adicionado para gerar hashes únicos nos PDFs
+import uuid
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse # Mantido caso precise no futuro, mas não usado neste endpoint
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from supabase import create_client, Client
 import pulp
 from dotenv import load_dotenv
@@ -28,25 +27,45 @@ app.add_middleware(
 )
 
 # =================================================================
-# MODELOS DE DADOS (Pydantic)
+# MODELOS DE DADOS (Pydantic com Blindagem contra Erro 422)
 # =================================================================
 class DadosLote(BaseModel):
-    user_id: str
+    user_id: str = Field(alias="userId", default="")
     linhagem: str
-    idade_semanas: int
-    temperatura_ambiente: float
-    peso_batida_kg: float
+    idade_semanas: int = Field(alias="idadeSemanas", default=0)
+    temperatura_ambiente: float = Field(alias="temperaturaAmbiente", default=25.0)
+    peso_batida_kg: float = Field(alias="pesoBatidaKg", default=100.0)
+
+    class Config:
+        populate_by_name = True
 
 class ItemReceita(BaseModel):
     nome: str
     peso: float
 
+    @field_validator('peso', mode='before')
+    @classmethod
+    def converter_peso(cls, v):
+        if isinstance(v, str):
+            return float(v.replace(',', '.'))
+        return float(v)
+
 class DadosConfirmacao(BaseModel):
-    lote_id: str
-    nome_lote: str
-    peso_batida_kg: float
-    custo_total: float
-    composicao_nova: list[ItemReceita]
+    lote_id: str = Field(alias="loteId")
+    nome_lote: str = Field(alias="nomeLote")
+    peso_batida_kg: float = Field(alias="pesoBatida")
+    custo_total: float = Field(alias="custoTotal")
+    composicao_nova: list[ItemReceita] = Field(alias="composicaoNova")
+
+    class Config:
+        populate_by_name = True
+
+    @field_validator('peso_batida_kg', 'custo_total', mode='before')
+    @classmethod
+    def converter_para_float(cls, v):
+        if isinstance(v, str):
+            return float(v.replace(',', '.'))
+        return float(v)
 
 
 # =================================================================
@@ -236,7 +255,7 @@ def confirmar_e_gerar_os(dados: DadosConfirmacao):
 
     # 3. GERAR A ORDEM DE SERVIÇO (PDF BLINDADO)
     try:
-        pdf = FPDF(orientation="L", format="A4") # Paisagem para caber a tabela de assinatura
+        pdf = FPDF(orientation="L", format="A4")
         pdf.add_page()
         
         # --- CABEÇALHO ---
@@ -249,7 +268,7 @@ def confirmar_e_gerar_os(dados: DadosConfirmacao):
         pdf.cell(0, 8, f"Peso Diario da Batida: {dados.peso_batida_kg} kg", ln=True)
         pdf.ln(10)
 
-        # --- A RECEITA NOVA (Apenas para referência do tratador) ---
+        # --- A RECEITA NOVA ---
         pdf.set_font("helvetica", "B", 12)
         pdf.cell(0, 8, "FORMULACAO DA RACAO NOVA (DESTINO):", ln=True)
         pdf.set_font("helvetica", "", 11)
@@ -257,7 +276,7 @@ def confirmar_e_gerar_os(dados: DadosConfirmacao):
         pdf.multi_cell(0, 8, texto_nova)
         pdf.ln(10)
 
-        # --- TABELA DE TRANSIÇÃO (A REGRA DA BETONEIRA) ---
+        # --- TABELA DE TRANSIÇÃO ---
         pdf.set_font("helvetica", "B", 12)
         if teve_racao_anterior:
             pdf.cell(0, 10, "CRONOGRAMA RIGOROSO DE TRANSICAO (7 DIAS):", ln=True)
@@ -265,7 +284,6 @@ def confirmar_e_gerar_os(dados: DadosConfirmacao):
             pdf.cell(0, 10, "PRIMEIRA RACAO (SEM TRANSICAO NECESSARIA):", ln=True)
         
         pdf.set_font("helvetica", "B", 10)
-        # Cabeçalhos da Tabela
         pdf.cell(30, 10, "DIA", border=1, align="C")
         pdf.cell(50, 10, "RACAO ANTIGA (KG)", border=1, align="C")
         pdf.cell(50, 10, "RACAO NOVA (KG)", border=1, align="C")
@@ -275,7 +293,6 @@ def confirmar_e_gerar_os(dados: DadosConfirmacao):
 
         pdf.set_font("helvetica", "", 11)
 
-        # Lógica de cálculo dos 7 dias
         dias_transicao = [
             ("Dia 1", 0.75, 0.25),
             ("Dia 2", 0.75, 0.25),
@@ -287,7 +304,6 @@ def confirmar_e_gerar_os(dados: DadosConfirmacao):
         ]
 
         if not teve_racao_anterior:
-            # Se não tem ração anterior, é direto 100% da nova
             dias_transicao = [("Dia 1 em diante", 0.0, 1.0)]
 
         for dia_nome, perc_antiga, perc_nova in dias_transicao:
@@ -298,35 +314,31 @@ def confirmar_e_gerar_os(dados: DadosConfirmacao):
             pdf.cell(50, 12, f"{kg_antiga:.2f} kg", border=1, align="C")
             pdf.cell(50, 12, f"{kg_nova:.2f} kg", border=1, align="C")
             pdf.cell(40, 12, f"{dados.peso_batida_kg:.2f} kg", border=1, align="C")
-            pdf.cell(80, 12, "", border=1, align="C") # Espaço em branco para assinar a caneta
+            pdf.cell(80, 12, "", border=1, align="C")
             pdf.ln(12)
 
         # --- RODAPÉ E AVISO ---
         pdf.ln(10)
         pdf.set_font("helvetica", "B", 10)
-        pdf.set_text_color(200, 0, 0) # Texto em vermelho
+        pdf.set_text_color(200, 0, 0)
         pdf.cell(0, 10, "ATENCAO: Mudancas bruscas de racao sem respeitar a transicao acima causam queda letal na producao.", ln=True, align="C")
         
         # Converter para binário
         pdf_bytes = pdf.output()
         
-        # --- A MÁGICA DA ARQUITETURA ESCALÁVEL COMEÇA AQUI ---
-        # 1. Limpar nome e gerar ID único para o arquivo
+        # --- UPLOAD SUPABASE ---
         hash_unico = uuid.uuid4().hex[:8]
         nome_lote_limpo = dados.nome_lote.replace(" ", "_").replace("/", "-")
         nome_arquivo = f"OS_Transicao_{nome_lote_limpo}_{hash_unico}.pdf"
         
-        # 2. Upload para o bucket "pdfs" no Supabase Storage
         supabase.storage.from_("pdfs").upload(
             path=nome_arquivo, 
             file=bytes(pdf_bytes),
             file_options={"content-type": "application/pdf"}
         )
         
-        # 3. Pegar o Link Público
         url_publica = supabase.storage.from_("pdfs").get_public_url(nome_arquivo)
         
-        # 4. Devolver apenas um JSON leve para o celular/navegador
         return {
             "status": "sucesso", 
             "url_pdf": url_publica,
