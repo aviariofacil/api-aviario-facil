@@ -9,6 +9,10 @@ import pulp
 from dotenv import load_dotenv
 from fpdf import FPDF
 
+# NOVOS IMPORTS PARA CAPTURAR O ERRO 422
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
 load_dotenv()
 
 # =================================================================
@@ -27,7 +31,19 @@ app.add_middleware(
 )
 
 # =================================================================
-# MODELOS DE DADOS (Pydantic com Blindagem contra Erro 422)
+# MÁQUINA DE RAIO-X: CAPTURADOR DE ERRO 422 DETALHADO
+# =================================================================
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request, exc):
+    print(f"=== ERRO 422 DETALHADO ===")
+    print(f"Erros: {exc.errors()}")
+    return JSONResponse(
+        status_code=422,
+        content={"detail": exc.errors(), "mensagem": "Erro de validação no Pydantic"}
+    )
+
+# =================================================================
+# MODELOS DE DADOS (Pydantic com Blindagem)
 # =================================================================
 class DadosLote(BaseModel):
     user_id: str = Field(alias="userId", default="")
@@ -113,7 +129,6 @@ def formular_racao(dados: DadosLote):
     FLEX_TETO_CALCIO = 1.06      
     FLEX_TETO_MICRO_MINERAL = 1.35 
 
-    # --- SCANNER DE DIAGNÓSTICO (PRE-FLIGHT CHECK) ---
     motivos_falha = []
     
     peso_total_estoque = sum(estoque_map[n]["qtd"] for n in ingredientes)
@@ -161,15 +176,12 @@ def formular_racao(dados: DadosLote):
             
         vars_[nome] = pulp.LpVariable(f"x_{nome.replace(' ', '_')}", lowBound=min_inc, upBound=limite_fisico)
 
-    # Custo Total e Peso Estrito
     prob += pulp.lpSum([vars_[n] * estoque_map[n]["preco"] for n in ingredientes]), "Custo"
     prob += pulp.lpSum([vars_[n] for n in ingredientes]) == dados.peso_batida_kg, "Peso_Total"
     
-    # Proteína
     meta_pb = ((meta.get("meta_proteina_percent") or 0)/100) * dados.peso_batida_kg
     prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("proteina_bruta") or 0)/100) for n in ingredientes]) >= meta_pb * FLEX_PISO_GERAL, "Proteina"
 
-    # --- ENERGIA (Ajuste de Estresse Térmico Inteligente) ---
     temp_limite = 25.0
     fator_ajuste = 0.007 
     energia_meta = meta.get("meta_energia_kcal") or 0
@@ -181,11 +193,9 @@ def formular_racao(dados: DadosLote):
     meta_en = energia_meta * dados.peso_batida_kg
     prob += pulp.lpSum([vars_[n] * (ingredientes[n].get("energia_metabolizavel_aves") or 0) for n in ingredientes]) >= meta_en * FLEX_PISO_GERAL, "Energia"
 
-    # Gordura Máxima
     limite_ee = (meta.get("meta_extrato_etereo_max_percent") or 5.0) / 100 * dados.peso_batida_kg
     prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("extrato_etereo") or 0) / 100) for n in ingredientes]) <= limite_ee * 1.15, "Max_Extrato_Etereo"
 
-    # --- MINERAIS ---
     valor_calcio = meta.get("meta_calcio_percent")
     if valor_calcio and valor_calcio > 0:
         req_ca = (valor_calcio / 100) * dados.peso_batida_kg
@@ -203,7 +213,6 @@ def formular_racao(dados: DadosLote):
             prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get(cat_col) or 0)/100) for n in ingredientes]) >= req_micro * FLEX_PISO_MINERAL, f"Req_Min_{cat_col}"
             prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get(cat_col) or 0)/100) for n in ingredientes]) <= req_micro * FLEX_TETO_MICRO_MINERAL, f"Req_Max_{cat_col}"
 
-    # --- AMINOÁCIDOS ---
     regras_aminoacidos = {
         "meta_lisina_dig_percent": "lisina_dig",
         "meta_met_cis_dig_percent": "metionina_cistina_dig", 
@@ -216,7 +225,6 @@ def formular_racao(dados: DadosLote):
             req_aa = (valor_meta / 100) * dados.peso_batida_kg
             prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get(cat_col) or 0)/100) for n in ingredientes]) >= req_aa * FLEX_PISO_GERAL, f"Req_Min_{cat_col}"
 
-    # Execução do Solver
     prob.solve(pulp.PULP_CBC_CMD(msg=0))
     
     if pulp.LpStatus[prob.status] != 'Optimal':
@@ -237,7 +245,6 @@ def formular_racao(dados: DadosLote):
 # =================================================================
 @app.post("/api/v1/confirmar-racao-pdf")
 def confirmar_e_gerar_os(dados: DadosConfirmacao):
-    # 1. BUSCAR A RECEITA ANTIGA (Antes de sobrescrever)
     res_lote = supabase.table("lotes").select("racao_atual").eq("id", dados.lote_id).execute()
     
     if not res_lote.data:
@@ -246,19 +253,16 @@ def confirmar_e_gerar_os(dados: DadosConfirmacao):
     racao_antiga = res_lote.data[0].get("racao_atual") or {}
     teve_racao_anterior = bool(racao_antiga.get("composicao"))
 
-    # 2. ATUALIZAR O BANCO (O Commit Real)
     nova_racao_json = {
         "custo_total": dados.custo_total,
         "composicao": [item.dict() for item in dados.composicao_nova]
     }
     supabase.table("lotes").update({"racao_atual": nova_racao_json}).eq("id", dados.lote_id).execute()
 
-    # 3. GERAR A ORDEM DE SERVIÇO (PDF BLINDADO)
     try:
         pdf = FPDF(orientation="L", format="A4")
         pdf.add_page()
         
-        # --- CABEÇALHO ---
         pdf.set_font("helvetica", "B", 16)
         pdf.cell(0, 10, "ORDEM DE SERVICO: TRANSICAO E MISTURA DE RACAO", ln=True, align="C")
         pdf.ln(5)
@@ -268,7 +272,6 @@ def confirmar_e_gerar_os(dados: DadosConfirmacao):
         pdf.cell(0, 8, f"Peso Diario da Batida: {dados.peso_batida_kg} kg", ln=True)
         pdf.ln(10)
 
-        # --- A RECEITA NOVA ---
         pdf.set_font("helvetica", "B", 12)
         pdf.cell(0, 8, "FORMULACAO DA RACAO NOVA (DESTINO):", ln=True)
         pdf.set_font("helvetica", "", 11)
@@ -276,7 +279,6 @@ def confirmar_e_gerar_os(dados: DadosConfirmacao):
         pdf.multi_cell(0, 8, texto_nova)
         pdf.ln(10)
 
-        # --- TABELA DE TRANSIÇÃO ---
         pdf.set_font("helvetica", "B", 12)
         if teve_racao_anterior:
             pdf.cell(0, 10, "CRONOGRAMA RIGOROSO DE TRANSICAO (7 DIAS):", ln=True)
@@ -317,16 +319,13 @@ def confirmar_e_gerar_os(dados: DadosConfirmacao):
             pdf.cell(80, 12, "", border=1, align="C")
             pdf.ln(12)
 
-        # --- RODAPÉ E AVISO ---
         pdf.ln(10)
         pdf.set_font("helvetica", "B", 10)
         pdf.set_text_color(200, 0, 0)
         pdf.cell(0, 10, "ATENCAO: Mudancas bruscas de racao sem respeitar a transicao acima causam queda letal na producao.", ln=True, align="C")
         
-        # Converter para binário
         pdf_bytes = pdf.output()
         
-        # --- UPLOAD SUPABASE ---
         hash_unico = uuid.uuid4().hex[:8]
         nome_lote_limpo = dados.nome_lote.replace(" ", "_").replace("/", "-")
         nome_arquivo = f"OS_Transicao_{nome_lote_limpo}_{hash_unico}.pdf"
