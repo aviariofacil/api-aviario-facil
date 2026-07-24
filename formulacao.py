@@ -43,6 +43,18 @@ async def validation_exception_handler(request, exc):
     )
 
 # =================================================================
+# HEALTH CHECK: ENDPOINT LEVE PARA MONITORAMENTO E CRON-JOB
+# =================================================================
+@app.get("/health", tags=["Infraestrutura"])
+def health_check():
+    """
+    Rota exclusiva para ping e keep-alive. 
+    Retorna um payload mínimo para evitar sobrecarga de banda e CPU.
+    """
+    return {"status": "online", "motor": "Aviário Fácil"}
+
+
+# =================================================================
 # MODELOS DE DADOS (Pydantic com Blindagem)
 # =================================================================
 class DadosLote(BaseModel):
