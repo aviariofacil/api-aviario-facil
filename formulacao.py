@@ -9,7 +9,6 @@ import pulp
 from dotenv import load_dotenv
 from fpdf import FPDF
 
-# NOVOS IMPORTS PARA CAPTURAR O ERRO 422
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
@@ -43,19 +42,15 @@ async def validation_exception_handler(request, exc):
     )
 
 # =================================================================
-# HEALTH CHECK: ENDPOINT LEVE PARA MONITORAMENTO E CRON-JOB
+# HEALTH CHECK
 # =================================================================
 @app.get("/health", tags=["Infraestrutura"])
 def health_check():
-    """
-    Rota exclusiva para ping e keep-alive. 
-    Retorna um payload mínimo para evitar sobrecarga de banda e CPU.
-    """
     return {"status": "online", "motor": "Aviário Fácil"}
 
 
 # =================================================================
-# MODELOS DE DADOS (Pydantic com Blindagem)
+# MODELOS DE DADOS
 # =================================================================
 class DadosLote(BaseModel):
     user_id: str = Field(alias="userId", default="")
@@ -81,6 +76,7 @@ class ItemReceita(BaseModel):
 class DadosConfirmacao(BaseModel):
     lote_id: str = Field(alias="loteId")
     nome_lote: str = Field(alias="nomeLote")
+    fase: str = Field(alias="fase", default="Não informada") # <-- PORTA ABERTA PARA A FASE
     peso_batida_kg: float = Field(alias="pesoBatida")
     custo_total: float = Field(alias="custoTotal")
     composicao_nova: list[ItemReceita] = Field(alias="composicaoNova")
@@ -97,7 +93,7 @@ class DadosConfirmacao(BaseModel):
 
 
 # =================================================================
-# ENDPOINT 1: MOTOR DE FORMULAÇÃO MATEMÁTICA (SIMULAÇÃO)
+# ENDPOINT 1: MOTOR DE FORMULAÇÃO MATEMÁTICA
 # =================================================================
 @app.post("/api/v1/formular")
 def formular_racao(dados: DadosLote):
@@ -135,7 +131,6 @@ def formular_racao(dados: DadosLote):
             detail=f"Falha de sincronia. Itens no estoque sem catálogo oficial: {', '.join(ingredientes_sem_cadastro)}"
         )
 
-    # --- PARÂMETROS DE FLEXIBILIDADE NUTRICIONAL ---
     FLEX_PISO_GERAL = 0.97       
     FLEX_PISO_MINERAL = 0.96     
     FLEX_TETO_CALCIO = 1.06      
@@ -247,6 +242,7 @@ def formular_racao(dados: DadosLote):
 
     return {
         "status": "sucesso", 
+        "fase": meta.get("nome_fase", "Não informada"), # <-- FASE EXTRAÍDA DO BANCO
         "custo_total": pulp.value(prob.objective), 
         "receita": [{"nome": n, "peso": round(v.varValue, 3)} for n, v in vars_.items() if v.varValue > 0.001]
     }
@@ -265,7 +261,9 @@ def confirmar_e_gerar_os(dados: DadosConfirmacao):
     racao_antiga = res_lote.data[0].get("racao_atual") or {}
     teve_racao_anterior = bool(racao_antiga.get("composicao"))
 
+    # INJEÇÃO DA FASE NO JSON QUE VAI PARA O BANCO DE DADOS
     nova_racao_json = {
+        "fase": dados.fase,
         "custo_total": dados.custo_total,
         "composicao": [item.dict() for item in dados.composicao_nova]
     }
@@ -281,6 +279,7 @@ def confirmar_e_gerar_os(dados: DadosConfirmacao):
         
         pdf.set_font("helvetica", "", 12)
         pdf.cell(0, 8, f"Lote/Galpao: {dados.nome_lote} | Lote ID: {dados.lote_id[:8]}...", ln=True)
+        pdf.cell(0, 8, f"Fase Nutricional: {dados.fase}", ln=True) # <-- FASE IMPRESSA NO PDF
         pdf.cell(0, 8, f"Peso Diario da Batida: {dados.peso_batida_kg} kg", ln=True)
         pdf.ln(10)
 
