@@ -74,12 +74,12 @@ class ItemReceita(BaseModel):
         return float(v)
 
 class DadosConfirmacao(BaseModel):
-    lote_id: str = Field(alias="loteId")
-    nome_lote: str = Field(alias="nomeLote")
-    fase: str = Field(alias="fase", default="Não informada") # <-- PORTA ABERTA PARA A FASE
+    # Remoção total de referências a lotes (id e nome)
+    fase: str = Field(alias="fase", default="Não informada")
     peso_batida_kg: float = Field(alias="pesoBatida")
     custo_total: float = Field(alias="custoTotal")
     composicao_nova: list[ItemReceita] = Field(alias="composicaoNova")
+    teve_racao_anterior: bool = Field(alias="teveRacaoAnterior", default=False)
 
     class Config:
         populate_by_name = True
@@ -99,7 +99,6 @@ class DadosConfirmacao(BaseModel):
 def formular_racao(dados: DadosLote):
     user_id_limpo = dados.user_id.strip()
     
-    # 1. Buscar Metas Nutricionais
     res_exig = supabase.table("exigencias_nutricionais").select("*") \
         .eq("linhagem", dados.linhagem) \
         .lte("semana_inicio", dados.idade_semanas) \
@@ -109,7 +108,6 @@ def formular_racao(dados: DadosLote):
         raise HTTPException(status_code=404, detail="Meta nutricional não encontrada para esta idade/linhagem.")
     meta = res_exig.data[0]
 
-    # 2. Buscar Estoque
     res_estoque = supabase.table("estoque").select("*") \
         .eq("user_id", user_id_limpo) \
         .gt("quantidade_atual", 0).execute()
@@ -119,11 +117,9 @@ def formular_racao(dados: DadosLote):
     
     estoque_map = {item["nome_produto"]: {"preco": float(item["preco_medio"] or 0), "qtd": float(item["quantidade_atual"])} for item in res_estoque.data}
 
-    # 3. Buscar Catálogo Oficial
     res_cat = supabase.table("catalogo_oficial").select("*").in_("nome_ingrediente", list(estoque_map.keys())).execute()
     ingredientes = {i["nome_ingrediente"]: i for i in res_cat.data}
 
-    # Auditoria de Sincronia
     ingredientes_sem_cadastro = set(estoque_map.keys()) - set(ingredientes.keys())
     if ingredientes_sem_cadastro:
         raise HTTPException(
@@ -169,7 +165,6 @@ def formular_racao(dados: DadosLote):
             }
         )
 
-    # 4. Motor de Otimização (PuLP)
     prob = pulp.LpProblem("Formulacao_Custo_Minimo", pulp.LpMinimize)
     vars_ = {}
 
@@ -242,33 +237,18 @@ def formular_racao(dados: DadosLote):
 
     return {
         "status": "sucesso", 
-        "fase": meta.get("nome_fase", "Não informada"), # <-- FASE EXTRAÍDA DO BANCO
+        "fase": meta.get("nome_fase", "Não informada"), 
         "custo_total": pulp.value(prob.objective), 
         "receita": [{"nome": n, "peso": round(v.varValue, 3)} for n, v in vars_.items() if v.varValue > 0.001]
     }
 
 
 # =================================================================
-# ENDPOINT 2: O COMMIT E A ORDEM DE SERVIÇO (ATUALIZA O BANCO E GERA PDF)
+# ENDPOINT 2: GERADOR DE PDF UNIVERSAL E ANÔNIMO
 # =================================================================
 @app.post("/api/v1/confirmar-racao-pdf")
 def confirmar_e_gerar_os(dados: DadosConfirmacao):
-    res_lote = supabase.table("lotes").select("racao_atual").eq("id", dados.lote_id).execute()
     
-    if not res_lote.data:
-        raise HTTPException(status_code=404, detail="Lote não encontrado no banco de dados.")
-    
-    racao_antiga = res_lote.data[0].get("racao_atual") or {}
-    teve_racao_anterior = bool(racao_antiga.get("composicao"))
-
-    # INJEÇÃO DA FASE NO JSON QUE VAI PARA O BANCO DE DADOS
-    nova_racao_json = {
-        "fase": dados.fase,
-        "custo_total": dados.custo_total,
-        "composicao": [item.dict() for item in dados.composicao_nova]
-    }
-    supabase.table("lotes").update({"racao_atual": nova_racao_json}).eq("id", dados.lote_id).execute()
-
     try:
         pdf = FPDF(orientation="L", format="A4")
         pdf.add_page()
@@ -278,8 +258,7 @@ def confirmar_e_gerar_os(dados: DadosConfirmacao):
         pdf.ln(5)
         
         pdf.set_font("helvetica", "", 12)
-        pdf.cell(0, 8, f"Lote/Galpao: {dados.nome_lote} | Lote ID: {dados.lote_id[:8]}...", ln=True)
-        pdf.cell(0, 8, f"Fase Nutricional: {dados.fase}", ln=True) # <-- FASE IMPRESSA NO PDF
+        pdf.cell(0, 8, f"Fase Nutricional: {dados.fase}", ln=True)
         pdf.cell(0, 8, f"Peso Diario da Batida: {dados.peso_batida_kg} kg", ln=True)
         pdf.ln(10)
 
@@ -291,7 +270,7 @@ def confirmar_e_gerar_os(dados: DadosConfirmacao):
         pdf.ln(10)
 
         pdf.set_font("helvetica", "B", 12)
-        if teve_racao_anterior:
+        if dados.teve_racao_anterior:
             pdf.cell(0, 10, "CRONOGRAMA RIGOROSO DE TRANSICAO (7 DIAS):", ln=True)
         else:
             pdf.cell(0, 10, "PRIMEIRA RACAO (SEM TRANSICAO NECESSARIA):", ln=True)
@@ -316,7 +295,7 @@ def confirmar_e_gerar_os(dados: DadosConfirmacao):
             ("Dia 7", 0.00, 1.00),
         ]
 
-        if not teve_racao_anterior:
+        if not dados.teve_racao_anterior:
             dias_transicao = [("Dia 1 em diante", 0.0, 1.0)]
 
         for dia_nome, perc_antiga, perc_nova in dias_transicao:
@@ -338,8 +317,7 @@ def confirmar_e_gerar_os(dados: DadosConfirmacao):
         pdf_bytes = pdf.output()
         
         hash_unico = uuid.uuid4().hex[:8]
-        nome_lote_limpo = dados.nome_lote.replace(" ", "_").replace("/", "-")
-        nome_arquivo = f"OS_Transicao_{nome_lote_limpo}_{hash_unico}.pdf"
+        nome_arquivo = f"OS_Transicao_{hash_unico}.pdf"
         
         supabase.storage.from_("pdfs").upload(
             path=nome_arquivo, 
