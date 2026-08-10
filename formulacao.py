@@ -74,7 +74,6 @@ class ItemReceita(BaseModel):
         return float(v)
 
 class DadosConfirmacao(BaseModel):
-    # Remoção total de referências a lotes (id e nome)
     fase: str = Field(alias="fase", default="Não informada")
     peso_batida_kg: float = Field(alias="pesoBatida")
     custo_total: float = Field(alias="custoTotal")
@@ -138,13 +137,10 @@ def formular_racao(dados: DadosLote):
     if peso_total_estoque < dados.peso_batida_kg:
         motivos_falha.append(f"Volume insuficiente: Você tem {round(peso_total_estoque, 2)}kg no estoque, mas pediu uma batida de {dados.peso_batida_kg}kg.")
 
+    # Varredura Nutricional Básica (Não barra por aminoácido aqui, deixa o motor decidir)
     varredura_nutricional = [
         ("meta_proteina_percent", "proteina_bruta", "Proteína Bruta", FLEX_PISO_GERAL),
-        ("meta_calcio_percent", "calcio", "Cálcio", FLEX_PISO_MINERAL),
-        ("meta_fosforo_percent", "fosforo_disponivel_aves", "Fósforo Disponível", FLEX_PISO_MINERAL),
-        ("meta_sodio_percent", "sodio", "Sódio", FLEX_PISO_MINERAL),
-        ("meta_lisina_dig_percent", "lisina_dig", "Lisina", FLEX_PISO_GERAL),
-        ("meta_met_cis_dig_percent", "metionina_cistina_dig", "Metionina+Cistina", FLEX_PISO_GERAL)
+        ("meta_calcio_percent", "calcio", "Cálcio", FLEX_PISO_MINERAL)
     ]
 
     for meta_col, cat_col, nome_amigavel, flex_piso in varredura_nutricional:
@@ -165,74 +161,91 @@ def formular_racao(dados: DadosLote):
             }
         )
 
-    prob = pulp.LpProblem("Formulacao_Custo_Minimo", pulp.LpMinimize)
-    vars_ = {}
-
-    for nome, cat in ingredientes.items():
-        min_inc = (cat.get("limite_min_inclusao") or 0) / 100 * dados.peso_batida_kg
-        max_inc = (cat.get("limite_max_inclusao") or 100) / 100 * dados.peso_batida_kg
-        limite_fisico = min(max_inc, estoque_map[nome]["qtd"])
+    def tentar_resolver(ignorar_aminoacidos=False):
+        prob = pulp.LpProblem("Formulacao", pulp.LpMinimize)
+        vars_ = {}
         
-        if limite_fisico < min_inc:
-            min_inc = 0.0 
+        for nome, cat in ingredientes.items():
+            min_inc = (cat.get("limite_min_inclusao") or 0) / 100 * dados.peso_batida_kg
+            max_inc = (cat.get("limite_max_inclusao") or 100) / 100 * dados.peso_batida_kg
+            limite_fisico = min(max_inc, estoque_map[nome]["qtd"])
             
-        vars_[nome] = pulp.LpVariable(f"x_{nome.replace(' ', '_')}", lowBound=min_inc, upBound=limite_fisico)
+            if limite_fisico < min_inc:
+                min_inc = 0.0 
+                
+            vars_[nome] = pulp.LpVariable(f"x_{nome.replace(' ', '_')}", lowBound=min_inc, upBound=limite_fisico)
 
-    prob += pulp.lpSum([vars_[n] * estoque_map[n]["preco"] for n in ingredientes]), "Custo"
-    prob += pulp.lpSum([vars_[n] for n in ingredientes]) == dados.peso_batida_kg, "Peso_Total"
+        # Custo e Peso
+        prob += pulp.lpSum([vars_[n] * estoque_map[n]["preco"] for n in ingredientes]), "Custo"
+        prob += pulp.lpSum([vars_[n] for n in ingredientes]) == dados.peso_batida_kg, "Peso_Total"
+        
+        # Proteína Bruta
+        meta_pb = ((meta.get("meta_proteina_percent") or 0)/100) * dados.peso_batida_kg
+        prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("proteina_bruta") or 0)/100) for n in ingredientes]) >= meta_pb * FLEX_PISO_GERAL, "Proteina"
+
+        # Energia
+        temp_limite = 25.0
+        fator_ajuste = 0.007 
+        energia_meta = meta.get("meta_energia_kcal") or 0
+        semana_imunidade = 4 
+
+        if dados.idade_semanas > semana_imunidade and dados.temperatura_ambiente > temp_limite:
+            energia_meta = energia_meta * (1 + ((dados.temperatura_ambiente - temp_limite) * fator_ajuste))
+        
+        meta_en = energia_meta * dados.peso_batida_kg
+        prob += pulp.lpSum([vars_[n] * (ingredientes[n].get("energia_metabolizavel_aves") or 0) for n in ingredientes]) >= meta_en * FLEX_PISO_GERAL, "Energia"
+
+        # Extrato Etéreo
+        limite_ee = (meta.get("meta_extrato_etereo_max_percent") or 5.0) / 100 * dados.peso_batida_kg
+        prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("extrato_etereo") or 0) / 100) for n in ingredientes]) <= limite_ee * 1.15, "Max_Extrato_Etereo"
+
+        # Cálcio
+        valor_calcio = meta.get("meta_calcio_percent")
+        if valor_calcio and valor_calcio > 0:
+            req_ca = (valor_calcio / 100) * dados.peso_batida_kg
+            prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("calcio") or 0)/100) for n in ingredientes]) >= req_ca * FLEX_PISO_MINERAL, "Req_Min_calcio"
+            prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("calcio") or 0)/100) for n in ingredientes]) <= req_ca * FLEX_TETO_CALCIO, "Req_Max_calcio"
+
+        # Minerais
+        regras_micro = {
+            "meta_fosforo_percent": "fosforo_disponivel_aves",
+            "meta_sodio_percent": "sodio"
+        }
+        for meta_col, cat_col in regras_micro.items():
+            valor_meta = meta.get(meta_col)
+            if valor_meta and valor_meta > 0:
+                req_micro = (valor_meta / 100) * dados.peso_batida_kg
+                prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get(cat_col) or 0)/100) for n in ingredientes]) >= req_micro * FLEX_PISO_MINERAL, f"Req_Min_{cat_col}"
+                prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get(cat_col) or 0)/100) for n in ingredientes]) <= req_micro * FLEX_TETO_MICRO_MINERAL, f"Req_Max_{cat_col}"
+
+        # Aminoácidos (Condicional)
+        if not ignorar_aminoacidos:
+            regras_aminoacidos = {
+                "meta_lisina_dig_percent": "lisina_dig",
+                "meta_met_cis_dig_percent": "metionina_cistina_dig", 
+                "meta_treonina_dig_percent": "treonina_dig",
+                "meta_triptofano_dig_percent": "triptofano_dig"
+            }
+            for meta_col, cat_col in regras_aminoacidos.items():
+                valor_meta = meta.get(meta_col)
+                if valor_meta and valor_meta > 0:
+                    req_aa = (valor_meta / 100) * dados.peso_batida_kg
+                    prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get(cat_col) or 0)/100) for n in ingredientes]) >= req_aa * FLEX_PISO_GERAL, f"Req_Min_{cat_col}"
+
+        prob.solve(pulp.PULP_CBC_CMD(msg=0))
+        return prob, vars_
+
+    # 1. Tenta formular com rigor técnico (Proteína Ideal)
+    prob, vars_ = tentar_resolver(ignorar_aminoacidos=False)
     
-    meta_pb = ((meta.get("meta_proteina_percent") or 0)/100) * dados.peso_batida_kg
-    prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("proteina_bruta") or 0)/100) for n in ingredientes]) >= meta_pb * FLEX_PISO_GERAL, "Proteina"
-
-    temp_limite = 25.0
-    fator_ajuste = 0.007 
-    energia_meta = meta.get("meta_energia_kcal") or 0
-    semana_imunidade = 4 
-
-    if dados.idade_semanas > semana_imunidade and dados.temperatura_ambiente > temp_limite:
-        energia_meta = energia_meta * (1 + ((dados.temperatura_ambiente - temp_limite) * fator_ajuste))
-    
-    meta_en = energia_meta * dados.peso_batida_kg
-    prob += pulp.lpSum([vars_[n] * (ingredientes[n].get("energia_metabolizavel_aves") or 0) for n in ingredientes]) >= meta_en * FLEX_PISO_GERAL, "Energia"
-
-    limite_ee = (meta.get("meta_extrato_etereo_max_percent") or 5.0) / 100 * dados.peso_batida_kg
-    prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("extrato_etereo") or 0) / 100) for n in ingredientes]) <= limite_ee * 1.15, "Max_Extrato_Etereo"
-
-    valor_calcio = meta.get("meta_calcio_percent")
-    if valor_calcio and valor_calcio > 0:
-        req_ca = (valor_calcio / 100) * dados.peso_batida_kg
-        prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("calcio") or 0)/100) for n in ingredientes]) >= req_ca * FLEX_PISO_MINERAL, "Req_Min_calcio"
-        prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("calcio") or 0)/100) for n in ingredientes]) <= req_ca * FLEX_TETO_CALCIO, "Req_Max_calcio"
-
-    regras_micro = {
-        "meta_fosforo_percent": "fosforo_disponivel_aves",
-        "meta_sodio_percent": "sodio"
-    }
-    for meta_col, cat_col in regras_micro.items():
-        valor_meta = meta.get(meta_col)
-        if valor_meta and valor_meta > 0:
-            req_micro = (valor_meta / 100) * dados.peso_batida_kg
-            prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get(cat_col) or 0)/100) for n in ingredientes]) >= req_micro * FLEX_PISO_MINERAL, f"Req_Min_{cat_col}"
-            prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get(cat_col) or 0)/100) for n in ingredientes]) <= req_micro * FLEX_TETO_MICRO_MINERAL, f"Req_Max_{cat_col}"
-
-    regras_aminoacidos = {
-        "meta_lisina_dig_percent": "lisina_dig",
-        "meta_met_cis_dig_percent": "metionina_cistina_dig", 
-        "meta_treonina_dig_percent": "treonina_dig",
-        "meta_triptofano_dig_percent": "triptofano_dig"
-    }
-    for meta_col, cat_col in regras_aminoacidos.items():
-        valor_meta = meta.get(meta_col)
-        if valor_meta and valor_meta > 0:
-            req_aa = (valor_meta / 100) * dados.peso_batida_kg
-            prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get(cat_col) or 0)/100) for n in ingredientes]) >= req_aa * FLEX_PISO_GERAL, f"Req_Min_{cat_col}"
-
-    prob.solve(pulp.PULP_CBC_CMD(msg=0))
+    # 2. Se falhar, tenta formular modo sobrevivência (Foco na PB)
+    if pulp.LpStatus[prob.status] != 'Optimal':
+        prob, vars_ = tentar_resolver(ignorar_aminoacidos=True)
     
     if pulp.LpStatus[prob.status] != 'Optimal':
         raise HTTPException(
             status_code=400, 
-            detail="Inviavel: O motor nao conseguiu encontrar uma combinacao. Verifique limites de inclusao ou conflitos extremos nos nutrientes."
+            detail="Inviavel: O motor nao conseguiu encontrar uma combinacao nem mesmo focando apenas em Proteina Bruta. Verifique o seu estoque."
         )
 
     return {
