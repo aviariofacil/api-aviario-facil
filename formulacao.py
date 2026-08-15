@@ -12,6 +12,7 @@ from fpdf import FPDF
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+# Carrega as variáveis de ambiente (mantém suas keys seguras)
 load_dotenv()
 
 # =================================================================
@@ -78,7 +79,7 @@ class DadosConfirmacao(BaseModel):
     peso_batida_kg: float = Field(alias="pesoBatida")
     custo_total: float = Field(alias="custoTotal")
     composicao_nova: list[ItemReceita] = Field(alias="composicaoNova")
-    teve_racao_anterior: bool = Field(alias="teveRacaoAnterior", default=False)
+    teve_racao_anterior: bool = Field(alias="teveRacaoAnterior", default=True)
 
     class Config:
         populate_by_name = True
@@ -137,7 +138,6 @@ def formular_racao(dados: DadosLote):
     if peso_total_estoque < dados.peso_batida_kg:
         motivos_falha.append(f"Volume insuficiente: Você tem {round(peso_total_estoque, 2)}kg no estoque, mas pediu uma batida de {dados.peso_batida_kg}kg.")
 
-    # Varredura Nutricional Básica (Não barra por aminoácido aqui, deixa o motor decidir)
     varredura_nutricional = [
         ("meta_proteina_percent", "proteina_bruta", "Proteína Bruta", FLEX_PISO_GERAL),
         ("meta_calcio_percent", "calcio", "Cálcio", FLEX_PISO_MINERAL)
@@ -175,15 +175,12 @@ def formular_racao(dados: DadosLote):
                 
             vars_[nome] = pulp.LpVariable(f"x_{nome.replace(' ', '_')}", lowBound=min_inc, upBound=limite_fisico)
 
-        # Custo e Peso
         prob += pulp.lpSum([vars_[n] * estoque_map[n]["preco"] for n in ingredientes]), "Custo"
         prob += pulp.lpSum([vars_[n] for n in ingredientes]) == dados.peso_batida_kg, "Peso_Total"
         
-        # Proteína Bruta
         meta_pb = ((meta.get("meta_proteina_percent") or 0)/100) * dados.peso_batida_kg
         prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("proteina_bruta") or 0)/100) for n in ingredientes]) >= meta_pb * FLEX_PISO_GERAL, "Proteina"
 
-        # Energia
         temp_limite = 25.0
         fator_ajuste = 0.007 
         energia_meta = meta.get("meta_energia_kcal") or 0
@@ -195,18 +192,15 @@ def formular_racao(dados: DadosLote):
         meta_en = energia_meta * dados.peso_batida_kg
         prob += pulp.lpSum([vars_[n] * (ingredientes[n].get("energia_metabolizavel_aves") or 0) for n in ingredientes]) >= meta_en * FLEX_PISO_GERAL, "Energia"
 
-        # Extrato Etéreo
         limite_ee = (meta.get("meta_extrato_etereo_max_percent") or 5.0) / 100 * dados.peso_batida_kg
         prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("extrato_etereo") or 0) / 100) for n in ingredientes]) <= limite_ee * 1.15, "Max_Extrato_Etereo"
 
-        # Cálcio
         valor_calcio = meta.get("meta_calcio_percent")
         if valor_calcio and valor_calcio > 0:
             req_ca = (valor_calcio / 100) * dados.peso_batida_kg
             prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("calcio") or 0)/100) for n in ingredientes]) >= req_ca * FLEX_PISO_MINERAL, "Req_Min_calcio"
             prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get("calcio") or 0)/100) for n in ingredientes]) <= req_ca * FLEX_TETO_CALCIO, "Req_Max_calcio"
 
-        # Minerais
         regras_micro = {
             "meta_fosforo_percent": "fosforo_disponivel_aves",
             "meta_sodio_percent": "sodio"
@@ -218,7 +212,6 @@ def formular_racao(dados: DadosLote):
                 prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get(cat_col) or 0)/100) for n in ingredientes]) >= req_micro * FLEX_PISO_MINERAL, f"Req_Min_{cat_col}"
                 prob += pulp.lpSum([vars_[n] * ((ingredientes[n].get(cat_col) or 0)/100) for n in ingredientes]) <= req_micro * FLEX_TETO_MICRO_MINERAL, f"Req_Max_{cat_col}"
 
-        # Aminoácidos (Condicional)
         if not ignorar_aminoacidos:
             regras_aminoacidos = {
                 "meta_lisina_dig_percent": "lisina_dig",
@@ -235,10 +228,8 @@ def formular_racao(dados: DadosLote):
         prob.solve(pulp.PULP_CBC_CMD(msg=0))
         return prob, vars_
 
-    # 1. Tenta formular com rigor técnico (Proteína Ideal)
     prob, vars_ = tentar_resolver(ignorar_aminoacidos=False)
     
-    # 2. Se falhar, tenta formular modo sobrevivência (Foco na PB)
     if pulp.LpStatus[prob.status] != 'Optimal':
         prob, vars_ = tentar_resolver(ignorar_aminoacidos=True)
     
@@ -257,12 +248,17 @@ def formular_racao(dados: DadosLote):
 
 
 # =================================================================
-# ENDPOINT 2: GERADOR DE PDF UNIVERSAL E ANÔNIMO
+# ENDPOINT 2: GERADOR DE PDF UNIVERSAL E ANÔNIMO (COM INTELIGÊNCIA BIOLÓGICA)
 # =================================================================
 @app.post("/api/v1/confirmar-racao-pdf")
 def confirmar_e_gerar_os(dados: DadosConfirmacao):
     
     try:
+        fase_nome_limpo = dados.fase.strip().lower()
+        precisa_transicao = not (fase_nome_limpo == "pré-inicial" or fase_nome_limpo == "pre-inicial")
+
+        dados.teve_racao_anterior = precisa_transicao
+
         pdf = FPDF(orientation="L", format="A4")
         pdf.add_page()
         
